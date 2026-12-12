@@ -55,25 +55,40 @@ jobs:
           colab --auth=oauth2 status
           colab --auth=oauth2 status | grep -q "\[$SESSION\]"
 
-      - name: Run 20-minute auto-rotating keepalive loop
+      - name: Run 20-minute auto-rotating keepalive loop (Phase 5 -> Phase 6 White-Box CrossTok OPD)
         run: |
           for i in $(seq 1 "$MAX_ROTATIONS"); do
             echo "=== Rotation $i / $MAX_ROTATIONS ($(date -u '+%Y-%m-%d %H:%M:%S UTC')) ==="
             colab --auth=oauth2 exec -s "$SESSION" --timeout 2200 <<'PYEOF' || true
-          import subprocess, sys
+          import os, subprocess, sys
+          p5_done = False
+          if os.path.exists("/content/phase5_sprint.log"):
+              with open("/content/phase5_sprint.log", "r", encoding="utf-8", errors="ignore") as f:
+                  if "[PHASE5] COMPLETE" in f.read():
+                      p5_done = True
+          if p5_done and os.path.exists("/content/run_phase6_whitebox_crosstok_opd_verification.sh"):
+              target_script = "/content/run_phase6_whitebox_crosstok_opd_verification.sh"
+              target_log = "/content/phase6_opd.log"
+              target_pid = "/content/phase6_opd.pid"
+              os.chmod(target_script, 0o755)
+          else:
+              target_script = "/content/run_phase5_1400px_r64_breakthrough.sh"
+              target_log = "/content/phase5_sprint.log"
+              target_pid = "/content/phase5_sprint.pid"
           rc = subprocess.run([
               sys.executable, "-u",
               "/content/tri-gui-agent/scripts/colab_v1/colab_kernel_busy_launcher.py",
-              "--script", "/content/run_phase5_1400px_r64_breakthrough.sh",
-              "--log", "/content/phase5_sprint.log",
+              "--script", target_script,
+              "--log", target_log,
               "--heartbeat-sec", "60",
               "--max-session-sec", "1200",
-              "--pid-file", "/content/phase5_sprint.pid",
+              "--pid-file", target_pid,
           ]).returncode
-          print("LAUNCHER_ROTATED_RC:", rc, flush=True)
+          print("LAUNCHER_ROTATED_RC:", rc, "SCRIPT:", target_script, flush=True)
           PYEOF
             colab --auth=oauth2 download -s "$SESSION" /content/phase5_sprint.log /tmp/p5.log || true
             tail -n 10 /tmp/p5.log 2>/dev/null || true
+            colab --auth=oauth2 download -s "$SESSION" /content/phase6_opd.log /tmp/p6.log 2>/dev/null && tail -n 10 /tmp/p6.log 2>/dev/null || true
             if ! colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
               echo "Session [$SESSION] no longer active; stopping relay."
               exit 0
