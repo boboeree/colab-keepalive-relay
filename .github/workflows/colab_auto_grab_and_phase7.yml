@@ -27,7 +27,7 @@ concurrency:
 jobs:
   grab_and_launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 330
     env:
       PYTHON_KEYRING_BACKEND: keyring.backends.fail.Keyring
       SESSION: ${{ inputs.session || 'a100_v9' }}
@@ -73,9 +73,9 @@ jobs:
               echo "=== Grab Attempt $attempt / $MAX_ATTEMPTS ($(date -u '+%Y-%m-%d %H:%M:%S UTC')) ==="
               for gpu_args in "--gpu G4" "--gpu A100 --high-mem" "--gpu H100" "--gpu A100"; do
                 echo "Trying: colab new -s $SESSION $gpu_args"
-                timeout 45 colab --auth=oauth2 new -s "$SESSION" $gpu_args || true
+                timeout 75 colab --auth=oauth2 new -s "$SESSION" $gpu_args || true
                 if colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
-                  VRAM=$(colab --auth=oauth2 exec -s "$SESSION" --timeout 60 "nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits" 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo "0")
+                  VRAM=$(colab --auth=oauth2 exec -s "$SESSION" --timeout 60 "import subprocess; print(subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits']).decode().strip().splitlines()[0])" 2>/dev/null | grep -oE '[0-9]+' | tail -n 1 || echo "0")
                   echo "Assigned GPU VRAM=${VRAM} MiB"
                   if [ "${VRAM:-0}" -ge 80000 ]; then
                     echo "SUCCESS: >=80GB GPU acquired!"
@@ -95,17 +95,18 @@ jobs:
             exit 0
           fi
 
-          # Persist updated sessions.json back to repo Secret for keepalive relay
-          gh secret set COLAB_SESSIONS_JSON -R "${{ github.repository }}" < ~/.config/colab-cli/sessions.json
+          SECRET_SYNCED=true
+          if ! gh secret set COLAB_SESSIONS_JSON -R "${{ github.repository }}" < ~/.config/colab-cli/sessions.json; then
+            echo "WARN: gh secret set COLAB_SESSIONS_JSON failed (check RELAY_GH_TOKEN permissions); will keepalive inline."
+            SECRET_SYNCED=false
+          fi
 
-          # Upload rclone.conf & HF token to VM
           colab --auth=oauth2 upload -s "$SESSION" ~/.config/rclone/rclone.conf /content/rclone.conf
           if [ -s ~/.cache/huggingface/token ]; then
             colab --auth=oauth2 upload -s "$SESSION" ~/.cache/huggingface/token /content/hf_token
           fi
 
-          # Headlessly mount Google Drive via rclone + extract latest code + bootstrap venv + start Phase 7
-          colab --auth=oauth2 exec -s "$SESSION" --timeout 900 <<'PYEOF'
+          colab --auth=oauth2 exec -s "$SESSION" --timeout 1800 <<'PYEOF'
           import os, shutil, subprocess, sys, time
 
           def run(cmd):
@@ -125,19 +126,54 @@ jobs:
           run("apt-get update -qq && apt-get install -y -qq fuse3 >/dev/null 2>&1 || true")
 
           os.makedirs("/content/drive/MyDrive", exist_ok=True)
-          if not os.path.exists("/content/drive/MyDrive/tri-gui-foundry/07_runs"):
+          mounted = False
+          if os.path.exists("/content/drive/MyDrive/tri-gui-foundry/07_runs"):
+              mounted = True
+          else:
               subprocess.Popen([
                   "rclone", "mount", "gdrive:", "/content/drive/MyDrive",
                   "--vfs-cache-mode", "writes", "--allow-non-empty", "--daemon"
               ])
-              for _ in range(30):
+              for _ in range(8):
                   if os.path.exists("/content/drive/MyDrive/tri-gui-foundry/07_runs"):
+                      mounted = True
                       break
                   time.sleep(2)
-          assert os.path.exists("/content/drive/MyDrive/tri-gui-foundry/07_runs"), "Headless Drive mount failed!"
-          print("[BOOTSTRAP] Headless Google Drive mounted cleanly!", flush=True)
 
-          # Restore latest code bundle from Drive
+          if not mounted:
+              print("[BOOTSTRAP] FUSE mount unavailable; falling back to high-speed rclone copy sync mode...", flush=True)
+              lake = "/content/drive/MyDrive/tri-gui-foundry"
+              os.makedirs(lake, exist_ok=True)
+              with open("/content/.rclone_sync_mode", "w") as f:
+                  f.write("1\n")
+              sync_dirs = [
+                  "08_code_bundle",
+                  "02_clean_parquet",
+                  "02_clean_parquet_spatial_v3",
+                  "02_clean_parquet_seed21_onpolicy",
+                  "02_clean_parquet_hybrid_v3",
+                  "02_clean_parquet_mai_gym_42",
+                  "02_clean_parquet_gen_2026",
+                  "02_clean_parquet_uis1_mobile",
+                  "03_eval_benchmarks",
+                  "03_flywheel_opd",
+                  "05_benchmarks",
+                  "07_runs/v2_qwen4_35b_a3b_a100_80gb/04_eval_scorecards",
+                  "07_runs/v2_qwen4_35b_a3b_a100_80gb/05_s3_grpo_r11_bf16/final_adapter",
+                  "07_runs/v2_qwen4_35b_a3b_a100_80gb/08_s4_grpo_final_bf16/final_adapter",
+                  "07_runs/v2_qwen4_35b_a3b_a100_80gb/10_s5_r64_1400px_grpo_bf16/final_adapter",
+                  "07_runs/v2_qwen4_35b_a3b_a100_80gb/11_s5_r64_grpo_r4_bf16/final_adapter",
+                  "07_runs/v2_qwen4_35b_a3b_a100_80gb/11_s5_r64_grpo_r8_bf16/final_adapter",
+                  "07_runs/v2_qwen4_35b_a3b_a100_80gb/13_s6b_crosstok_whitebox_opd_bf16/final_adapter",
+              ]
+              for sub in sync_dirs:
+                  subprocess.run(
+                      ["rclone", "copy", f"gdrive:tri-gui-foundry/{sub}", f"{lake}/{sub}", "--transfers", "8"],
+                      check=False,
+                  )
+          else:
+              print("[BOOTSTRAP] Headless Google Drive FUSE mounted cleanly!", flush=True)
+
           bundle = "/content/drive/MyDrive/tri-gui-foundry/08_code_bundle/tri_gui_agent_latest.tar.gz"
           assert os.path.exists(bundle), f"Missing code bundle: {bundle}"
           os.makedirs("/content/tri-gui-agent", exist_ok=True)
@@ -148,7 +184,6 @@ jobs:
           )
           os.chmod("/content/run_phase7_v1_consolidation_and_real_eval.sh", 0o755)
 
-          # Bootstrap isolated /content/venvs/qwen4 if missing
           if not os.path.exists("/content/venvs/qwen4/bin/python"):
               run("python3 -m pip install -q virtualenv")
               run("python3 -m virtualenv --system-site-packages /content/venvs/qwen4")
@@ -158,7 +193,6 @@ jobs:
                   "pyarrow pillow fastapi uvicorn httpx xgrammar"
               )
 
-          # Launch Phase 7 in background via nohup
           run("nohup bash /content/run_phase7_v1_consolidation_and_real_eval.sh > /content/phase7_v1.log 2>&1 & echo $! > /content/phase7_v1.pid")
           time.sleep(3)
           with open("/content/phase7_v1.pid") as f:
@@ -167,20 +201,40 @@ jobs:
           PYEOF
 
           echo "grabbed=true" >> "$GITHUB_OUTPUT"
+          echo "secret_synced=$SECRET_SYNCED" >> "$GITHUB_OUTPUT"
+
+          if [ "$SECRET_SYNCED" = "false" ]; then
+            echo "Running inline 20-minute keepalive rotations in current job..."
+            for r in $(seq 1 10); do
+              colab --auth=oauth2 exec -s "$SESSION" --timeout 2200 <<'PYEOF2' || true
+          import subprocess, sys
+          subprocess.run([
+              sys.executable, "-u",
+              "/content/tri-gui-agent/scripts/colab_v1/colab_kernel_busy_launcher.py",
+              "--script", "/content/run_phase7_v1_consolidation_and_real_eval.sh",
+              "--log", "/content/phase7_v1.log",
+              "--heartbeat-sec", "60",
+              "--max-session-sec", "1200",
+              "--pid-file", "/content/phase7_v1.pid",
+          ])
+          PYEOF2
+              colab --auth=oauth2 download -s "$SESSION" /content/phase7_v1.log /tmp/p7.log 2>/dev/null && tail -n 10 /tmp/p7.log 2>/dev/null || true
+            done
+          fi
 
       - name: Trigger Keepalive Relay or Continue Grabbing
         if: always()
         env:
           GH_TOKEN: ${{ secrets.RELAY_GH_TOKEN }}
         run: |
-          if [ "${{ steps.grab.outputs.grabbed }}" = "true" ]; then
+          if [ "${{ steps.grab.outputs.grabbed }}" = "true" ] && [ "${{ steps.grab.outputs.secret_synced }}" = "true" ]; then
             gh workflow run colab_keepalive.yml \
               -R "${{ github.repository }}" \
               -f session="$SESSION" \
               -f max_rotations=15 \
               -f relay=true
             echo "Triggered colab_keepalive.yml for $SESSION."
-          elif [ "$DO_RELAY" = "true" ]; then
+          elif [ "${{ steps.grab.outputs.grabbed }}" != "true" ] && [ "$DO_RELAY" = "true" ]; then
             gh workflow run colab_auto_grab_and_phase7.yml \
               -R "${{ github.repository }}" \
               -f session="$SESSION" \
