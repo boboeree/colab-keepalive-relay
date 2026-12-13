@@ -6,7 +6,7 @@ on:
       session:
         description: "Colab CLI session name"
         required: false
-        default: "a100_v8"
+        default: "a100_v9"
       max_rotations:
         description: "Number of 20-minute rotations per run (15 = ~5h)"
         required: false
@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: colab-keepalive-${{ inputs.session || 'a100_v8' }}
+  group: colab-keepalive-${{ inputs.session || 'a100_v9' }}
   cancel-in-progress: false
 
 jobs:
@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 330
     env:
       PYTHON_KEYRING_BACKEND: keyring.backends.fail.Keyring
-      SESSION: ${{ inputs.session || 'a100_v8' }}
+      SESSION: ${{ inputs.session || 'a100_v9' }}
       MAX_ROTATIONS: ${{ inputs.max_rotations || '15' }}
       DO_RELAY: ${{ inputs.relay || 'true' }}
     steps:
@@ -55,26 +55,32 @@ jobs:
           colab --auth=oauth2 status
           colab --auth=oauth2 status | grep -q "\[$SESSION\]"
 
-      - name: Run 20-minute auto-rotating keepalive loop (Phase 5 -> Phase 6 White-Box CrossTok OPD)
+      - name: Run 20-minute auto-rotating keepalive loop (Phase 7 V1.0 / Phase 5-6)
         run: |
           for i in $(seq 1 "$MAX_ROTATIONS"); do
             echo "=== Rotation $i / $MAX_ROTATIONS ($(date -u '+%Y-%m-%d %H:%M:%S UTC')) ==="
             colab --auth=oauth2 exec -s "$SESSION" --timeout 2200 <<'PYEOF' || true
           import os, subprocess, sys
-          p5_done = False
-          if os.path.exists("/content/phase5_sprint.log"):
-              with open("/content/phase5_sprint.log", "r", encoding="utf-8", errors="ignore") as f:
-                  if "[PHASE5] COMPLETE" in f.read():
-                      p5_done = True
-          if p5_done and os.path.exists("/content/run_phase6_whitebox_crosstok_opd_verification.sh"):
-              target_script = "/content/run_phase6_whitebox_crosstok_opd_verification.sh"
-              target_log = "/content/phase6_opd.log"
-              target_pid = "/content/phase6_opd.pid"
+          if os.path.exists("/content/run_phase7_v1_consolidation_and_real_eval.sh"):
+              target_script = "/content/run_phase7_v1_consolidation_and_real_eval.sh"
+              target_log = "/content/phase7_v1.log"
+              target_pid = "/content/phase7_v1.pid"
               os.chmod(target_script, 0o755)
           else:
-              target_script = "/content/run_phase5_1400px_r64_breakthrough.sh"
-              target_log = "/content/phase5_sprint.log"
-              target_pid = "/content/phase5_sprint.pid"
+              p5_done = False
+              if os.path.exists("/content/phase5_sprint.log"):
+                  with open("/content/phase5_sprint.log", "r", encoding="utf-8", errors="ignore") as f:
+                      if "[PHASE5] COMPLETE" in f.read():
+                          p5_done = True
+              if p5_done and os.path.exists("/content/run_phase6_whitebox_crosstok_opd_verification.sh"):
+                  target_script = "/content/run_phase6_whitebox_crosstok_opd_verification.sh"
+                  target_log = "/content/phase6_opd.log"
+                  target_pid = "/content/phase6_opd.pid"
+                  os.chmod(target_script, 0o755)
+              else:
+                  target_script = "/content/run_phase5_1400px_r64_breakthrough.sh"
+                  target_log = "/content/phase5_sprint.log"
+                  target_pid = "/content/phase5_sprint.pid"
           rc = subprocess.run([
               sys.executable, "-u",
               "/content/tri-gui-agent/scripts/colab_v1/colab_kernel_busy_launcher.py",
@@ -86,9 +92,8 @@ jobs:
           ]).returncode
           print("LAUNCHER_ROTATED_RC:", rc, "SCRIPT:", target_script, flush=True)
           PYEOF
-            colab --auth=oauth2 download -s "$SESSION" /content/phase5_sprint.log /tmp/p5.log || true
-            tail -n 10 /tmp/p5.log 2>/dev/null || true
-            colab --auth=oauth2 download -s "$SESSION" /content/phase6_opd.log /tmp/p6.log 2>/dev/null && tail -n 10 /tmp/p6.log 2>/dev/null || true
+            colab --auth=oauth2 download -s "$SESSION" /content/phase7_v1.log /tmp/p7.log 2>/dev/null && tail -n 10 /tmp/p7.log 2>/dev/null || true
+            colab --auth=oauth2 download -s "$SESSION" /content/v1_gateway_url.txt /tmp/gw.txt 2>/dev/null && cat /tmp/gw.txt 2>/dev/null || true
             if ! colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
               echo "Session [$SESSION] no longer active; stopping relay."
               exit 0

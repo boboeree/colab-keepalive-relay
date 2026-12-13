@@ -1,0 +1,190 @@
+name: Colab Auto-Grab & Launch Phase 7
+
+on:
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "Colab CLI session name"
+        required: false
+        default: "a100_v9"
+      max_grab_attempts:
+        description: "Number of grab cycles (90 x ~2m = ~3h per relay)"
+        required: false
+        default: "90"
+      relay:
+        description: "Relay if still 503 after max_grab_attempts"
+        required: false
+        default: "true"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: colab-autograb-${{ inputs.session || 'a100_v9' }}
+  cancel-in-progress: false
+
+jobs:
+  grab_and_launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      PYTHON_KEYRING_BACKEND: keyring.backends.fail.Keyring
+      SESSION: ${{ inputs.session || 'a100_v9' }}
+      MAX_ATTEMPTS: ${{ inputs.max_grab_attempts || '90' }}
+      DO_RELAY: ${{ inputs.relay || 'true' }}
+    steps:
+      - name: Install google-colab-cli
+        run: |
+          python3 -m pip install --upgrade pip --quiet
+          python3 -m pip install --quiet google-colab-cli
+
+      - name: Configure Colab OAuth & rclone
+        env:
+          COLAB_OAUTH_TOKEN_JSON: ${{ secrets.COLAB_OAUTH_TOKEN_JSON }}
+          COLAB_SESSIONS_JSON: ${{ secrets.COLAB_SESSIONS_JSON }}
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          mkdir -p ~/.config/colab-cli ~/.config/rclone ~/.cache/huggingface
+          printf '%s' "$COLAB_OAUTH_TOKEN_JSON" > ~/.config/colab-cli/token.json
+          if [ -n "$COLAB_SESSIONS_JSON" ]; then
+            printf '%s' "$COLAB_SESSIONS_JSON" > ~/.config/colab-cli/sessions.json
+          else
+            printf '[]' > ~/.config/colab-cli/sessions.json
+          fi
+          printf '{"enable_update_check": false}\n' > ~/.config/colab-cli/settings.json
+          printf '%s' "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          if [ -n "$HF_TOKEN" ]; then
+            printf '%s' "$HF_TOKEN" > ~/.cache/huggingface/token
+          fi
+          chmod 600 ~/.config/colab-cli/*.json ~/.config/rclone/rclone.conf
+
+      - name: Grab >=80GB GPU and launch Phase 7 headlessly
+        id: grab
+        env:
+          GH_TOKEN: ${{ secrets.RELAY_GH_TOKEN }}
+        run: |
+          echo "grabbed=false" >> "$GITHUB_OUTPUT"
+          if colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
+            echo "Session [$SESSION] already active!"
+          else
+            for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+              echo "=== Grab Attempt $attempt / $MAX_ATTEMPTS ($(date -u '+%Y-%m-%d %H:%M:%S UTC')) ==="
+              for gpu_args in "--gpu G4" "--gpu A100 --high-mem" "--gpu H100" "--gpu A100"; do
+                echo "Trying: colab new -s $SESSION $gpu_args"
+                timeout 45 colab --auth=oauth2 new -s "$SESSION" $gpu_args || true
+                if colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
+                  VRAM=$(colab --auth=oauth2 exec -s "$SESSION" --timeout 60 "nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits" 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo "0")
+                  echo "Assigned GPU VRAM=${VRAM} MiB"
+                  if [ "${VRAM:-0}" -ge 80000 ]; then
+                    echo "SUCCESS: >=80GB GPU acquired!"
+                    break 2
+                  else
+                    echo "VRAM < 80GB; releasing $SESSION..."
+                    colab --auth=oauth2 stop -s "$SESSION" || true
+                  fi
+                fi
+              done
+              sleep 90
+            done
+          fi
+
+          if ! colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
+            echo "Not acquired in this cycle; will relay."
+            exit 0
+          fi
+
+          # Persist updated sessions.json back to repo Secret for keepalive relay
+          gh secret set COLAB_SESSIONS_JSON -R "${{ github.repository }}" < ~/.config/colab-cli/sessions.json
+
+          # Upload rclone.conf & HF token to VM
+          colab --auth=oauth2 upload -s "$SESSION" ~/.config/rclone/rclone.conf /content/rclone.conf
+          if [ -s ~/.cache/huggingface/token ]; then
+            colab --auth=oauth2 upload -s "$SESSION" ~/.cache/huggingface/token /content/hf_token
+          fi
+
+          # Headlessly mount Google Drive via rclone + extract latest code + bootstrap venv + start Phase 7
+          colab --auth=oauth2 exec -s "$SESSION" --timeout 900 <<'PYEOF'
+          import os, shutil, subprocess, sys, time
+
+          def run(cmd):
+              print("[BOOTSTRAP]", cmd, flush=True)
+              subprocess.run(cmd, shell=True, check=True)
+
+          os.makedirs("/root/.config/rclone", exist_ok=True)
+          shutil.copy("/content/rclone.conf", "/root/.config/rclone/rclone.conf")
+          os.chmod("/root/.config/rclone/rclone.conf", 0o600)
+          if os.path.exists("/content/hf_token"):
+              os.makedirs("/root/.cache/huggingface", exist_ok=True)
+              shutil.copy("/content/hf_token", "/root/.cache/huggingface/token")
+              os.chmod("/root/.cache/huggingface/token", 0o600)
+
+          if not shutil.which("rclone"):
+              run("curl -fsSL https://rclone.org/install.sh | bash")
+          run("apt-get update -qq && apt-get install -y -qq fuse3 >/dev/null 2>&1 || true")
+
+          os.makedirs("/content/drive/MyDrive", exist_ok=True)
+          if not os.path.exists("/content/drive/MyDrive/tri-gui-foundry/07_runs"):
+              subprocess.Popen([
+                  "rclone", "mount", "gdrive:", "/content/drive/MyDrive",
+                  "--vfs-cache-mode", "writes", "--allow-non-empty", "--daemon"
+              ])
+              for _ in range(30):
+                  if os.path.exists("/content/drive/MyDrive/tri-gui-foundry/07_runs"):
+                      break
+                  time.sleep(2)
+          assert os.path.exists("/content/drive/MyDrive/tri-gui-foundry/07_runs"), "Headless Drive mount failed!"
+          print("[BOOTSTRAP] Headless Google Drive mounted cleanly!", flush=True)
+
+          # Restore latest code bundle from Drive
+          bundle = "/content/drive/MyDrive/tri-gui-foundry/08_code_bundle/tri_gui_agent_latest.tar.gz"
+          assert os.path.exists(bundle), f"Missing code bundle: {bundle}"
+          os.makedirs("/content/tri-gui-agent", exist_ok=True)
+          run(f"tar -xzf {bundle} -C /content/tri-gui-agent")
+          shutil.copy(
+              "/content/tri-gui-agent/scripts/colab_v1/run_phase7_v1_consolidation_and_real_eval.sh",
+              "/content/run_phase7_v1_consolidation_and_real_eval.sh",
+          )
+          os.chmod("/content/run_phase7_v1_consolidation_and_real_eval.sh", 0o755)
+
+          # Bootstrap isolated /content/venvs/qwen4 if missing
+          if not os.path.exists("/content/venvs/qwen4/bin/python"):
+              run("python3 -m pip install -q virtualenv")
+              run("python3 -m virtualenv --system-site-packages /content/venvs/qwen4")
+              run(
+                  "/content/venvs/qwen4/bin/pip install -q --upgrade "
+                  "transformers peft accelerate datasets trl bitsandbytes safetensors "
+                  "pyarrow pillow fastapi uvicorn httpx xgrammar"
+              )
+
+          # Launch Phase 7 in background via nohup
+          run("nohup bash /content/run_phase7_v1_consolidation_and_real_eval.sh > /content/phase7_v1.log 2>&1 & echo $! > /content/phase7_v1.pid")
+          time.sleep(3)
+          with open("/content/phase7_v1.pid") as f:
+              pid = f.read().strip()
+          print("[BOOTSTRAP] Phase 7 launched! PID=", pid, flush=True)
+          PYEOF
+
+          echo "grabbed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Keepalive Relay or Continue Grabbing
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.RELAY_GH_TOKEN }}
+        run: |
+          if [ "${{ steps.grab.outputs.grabbed }}" = "true" ]; then
+            gh workflow run colab_keepalive.yml \
+              -R "${{ github.repository }}" \
+              -f session="$SESSION" \
+              -f max_rotations=15 \
+              -f relay=true
+            echo "Triggered colab_keepalive.yml for $SESSION."
+          elif [ "$DO_RELAY" = "true" ]; then
+            gh workflow run colab_auto_grab_and_phase7.yml \
+              -R "${{ github.repository }}" \
+              -f session="$SESSION" \
+              -f max_grab_attempts="$MAX_ATTEMPTS" \
+              -f relay=true
+            echo "Relayed next auto-grab cycle for $SESSION."
+          fi
