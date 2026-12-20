@@ -6,13 +6,21 @@ on:
       session:
         description: "Colab CLI session name"
         required: false
-        default: "a100_v9"
-      max_rotations:
-        description: "Number of 20-minute rotations per run (15 = ~5h)"
+        default: "a100_v12"
+      max_cycles:
+        description: "Number of ~75s keepalive cycles per run (240 = ~5h)"
+        required: false
+        default: "240"
+      busy_sec:
+        description: "Seconds to keep Jupyter kernel busy per cycle"
+        required: false
+        default: "60"
+      sleep_sec:
+        description: "Seconds to sleep between fresh WebSocket rotations"
         required: false
         default: "15"
       relay:
-        description: "Trigger next 5h relay run before timeout"
+        description: "Automatically trigger next 5h relay run before job ends"
         required: false
         default: "true"
 
@@ -21,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: colab-keepalive-${{ inputs.session || 'a100_v9' }}
+  group: colab-keepalive-${{ inputs.session || 'a100_v12' }}
   cancel-in-progress: false
 
 jobs:
@@ -30,8 +38,10 @@ jobs:
     timeout-minutes: 330
     env:
       PYTHON_KEYRING_BACKEND: keyring.backends.fail.Keyring
-      SESSION: ${{ inputs.session || 'a100_v9' }}
-      MAX_ROTATIONS: ${{ inputs.max_rotations || '15' }}
+      SESSION: ${{ inputs.session || 'a100_v12' }}
+      MAX_CYCLES: ${{ inputs.max_cycles || '240' }}
+      BUSY_SEC: ${{ inputs.busy_sec || '60' }}
+      SLEEP_SEC: ${{ inputs.sleep_sec || '15' }}
       DO_RELAY: ${{ inputs.relay || 'true' }}
     steps:
       - name: Install google-colab-cli
@@ -39,84 +49,134 @@ jobs:
           python3 -m pip install --upgrade pip --quiet
           python3 -m pip install --quiet google-colab-cli
 
-      - name: Configure Colab OAuth and sessions
+      - name: Configure Colab OAuth and sessions (masked)
         env:
           COLAB_OAUTH_TOKEN_JSON: ${{ secrets.COLAB_OAUTH_TOKEN_JSON }}
           COLAB_SESSIONS_JSON: ${{ secrets.COLAB_SESSIONS_JSON }}
         run: |
+          set -euo pipefail
           mkdir -p ~/.config/colab-cli
           printf '%s' "$COLAB_OAUTH_TOKEN_JSON" > ~/.config/colab-cli/token.json
           printf '%s' "$COLAB_SESSIONS_JSON" > ~/.config/colab-cli/sessions.json
           printf '{"enable_update_check": false}\n' > ~/.config/colab-cli/settings.json
           chmod 600 ~/.config/colab-cli/*.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
 
-      - name: Verify Colab session
-        run: |
-          colab --auth=oauth2 status
-          colab --auth=oauth2 status | grep -q "\[$SESSION\]"
+          def mask_strings(obj):
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      if isinstance(v, str) and len(v) >= 8 and any(
+                          s in k.lower() for s in ("token", "secret", "auth", "key", "url", "endpoint", "cookie", "proxy")
+                      ):
+                          print(f"::add-mask::{v}", flush=True)
+                      else:
+                          mask_strings(v)
+              elif isinstance(obj, list):
+                  for item in obj:
+                      mask_strings(item)
 
-      - name: Run 20-minute auto-rotating keepalive loop (Phase 7 V1.0 / Phase 5-6)
+          for name in ("token.json", "sessions.json"):
+              p = Path.home() / ".config" / "colab-cli" / name
+              try:
+                  mask_strings(json.loads(p.read_text(encoding="utf-8")))
+              except Exception:
+                  pass
+          PY
+
+      - name: Verify Colab session is registered
         run: |
-          for i in $(seq 1 "$MAX_ROTATIONS"); do
-            echo "=== Rotation $i / $MAX_ROTATIONS ($(date -u '+%Y-%m-%d %H:%M:%S UTC')) ==="
-            colab --auth=oauth2 exec -s "$SESSION" --timeout 2200 <<'PYEOF' || true
-          import os, subprocess, sys
-          if os.path.exists("/content/run_phase7_v1_consolidation_and_real_eval.sh"):
-              target_script = "/content/run_phase7_v1_consolidation_and_real_eval.sh"
-              target_log = "/content/phase7_v1.log"
-              target_pid = "/content/phase7_v1.pid"
-              os.chmod(target_script, 0o755)
-          else:
-              p5_done = False
-              if os.path.exists("/content/phase5_sprint.log"):
-                  with open("/content/phase5_sprint.log", "r", encoding="utf-8", errors="ignore") as f:
-                      if "[PHASE5] COMPLETE" in f.read():
-                          p5_done = True
-              if p5_done and os.path.exists("/content/run_phase6_whitebox_crosstok_opd_verification.sh"):
-                  target_script = "/content/run_phase6_whitebox_crosstok_opd_verification.sh"
-                  target_log = "/content/phase6_opd.log"
-                  target_pid = "/content/phase6_opd.pid"
-                  os.chmod(target_script, 0o755)
-              else:
-                  target_script = "/content/run_phase5_1400px_r64_breakthrough.sh"
-                  target_log = "/content/phase5_sprint.log"
-                  target_pid = "/content/phase5_sprint.pid"
-          rc = subprocess.run([
-              sys.executable, "-u",
-              "/content/tri-gui-agent/scripts/colab_v1/colab_kernel_busy_launcher.py",
-              "--script", target_script,
-              "--log", target_log,
-              "--heartbeat-sec", "60",
-              "--max-session-sec", "1200",
-              "--pid-file", target_pid,
-          ]).returncode
-          print("LAUNCHER_ROTATED_RC:", rc, "SCRIPT:", target_script, flush=True)
+          set -euo pipefail
+          STATUS_OUT="$(timeout 45 colab --auth=oauth2 status 2>&1 || true)"
+          if printf '%s\n' "$STATUS_OUT" | grep -q "\[$SESSION\]"; then
+            echo "Session [$SESSION] is present and ready for Jupyter heartbeat relay."
+          else
+            echo "ERROR: Session [$SESSION] not found in colab-cli status."
+            exit 1
+          fi
+
+      - name: Run 5h auto-rotating Jupyter kernel busy heartbeat loop (read-only, never releases GPU)
+        run: |
+          set -u
+          CONSEC_FAIL=0
+          for i in $(seq 1 "$MAX_CYCLES"); do
+            echo "=== Relay Cycle $i / $MAX_CYCLES ($(date -u '+%Y-%m-%d %H:%M:%S UTC')) ==="
+            RC=0
+            timeout $((BUSY_SEC + 60)) colab --auth=oauth2 exec --session "$SESSION" --timeout $((BUSY_SEC + 35)) <<PYEOF || RC=$?
+          import subprocess, time, urllib.request
+          from pathlib import Path
+
+          busy_sec = int(${BUSY_SEC})
+          t0 = time.monotonic()
+
+          def probe_gpu():
+              try:
+                  gpu = subprocess.check_output(
+                      ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader"],
+                      text=True, timeout=10,
+                  ).strip().splitlines()[0]
+              except Exception:
+                  gpu = "unavailable"
+              try:
+                  procs = len([
+                      x for x in subprocess.check_output(
+                          ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                          text=True, timeout=10,
+                      ).strip().splitlines() if x.strip()
+                  ])
+              except Exception:
+                  procs = -1
+              vllm_ok = False
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8090/v1/models", timeout=2) as r:
+                      vllm_ok = (r.status == 200)
+              except Exception:
+                  vllm_ok = False
+              return gpu, procs, vllm_ok
+
+          gpu, procs, vllm_ok = probe_gpu()
+          print(f"[GH_KEEPALIVE] cycle=${i} elapsed=0s procs={procs} vllm8090={vllm_ok} gpu={gpu}", flush=True)
+          while time.monotonic() - t0 < busy_sec:
+              time.sleep(min(10.0, max(0.5, busy_sec - (time.monotonic() - t0))))
+          print(f"[GH_KEEPALIVE] cycle=${i} rotation_complete elapsed={int(time.monotonic()-t0)}s", flush=True)
           PYEOF
-            colab --auth=oauth2 download -s "$SESSION" /content/phase7_v1.log /tmp/p7.log 2>/dev/null && tail -n 10 /tmp/p7.log 2>/dev/null || true
-            colab --auth=oauth2 download -s "$SESSION" /content/v1_gateway_url.txt /tmp/gw.txt 2>/dev/null && cat /tmp/gw.txt 2>/dev/null || true
-            if ! colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
-              echo "Session [$SESSION] no longer active; stopping relay."
-              exit 0
+            if [ "$RC" -eq 0 ]; then
+              CONSEC_FAIL=0
+            else
+              CONSEC_FAIL=$((CONSEC_FAIL + 1))
+              echo "[WARN] Cycle $i exited rc=$RC (consecutive_failures=$CONSEC_FAIL)"
+              if [ "$CONSEC_FAIL" -ge 8 ]; then
+                echo "[STOP] 8 consecutive heartbeat failures; checking if session still exists..."
+                if ! timeout 45 colab --auth=oauth2 status 2>/dev/null | grep -q "\[$SESSION\]"; then
+                  echo "Session [$SESSION] no longer active; stopping relay."
+                  exit 0
+                fi
+                CONSEC_FAIL=0
+              fi
             fi
-            sleep 2
+            sleep "$SLEEP_SEC"
           done
 
       - name: Relay to next 5h run
         if: always()
         env:
-          GH_TOKEN: ${{ secrets.RELAY_GH_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELAY_GH_TOKEN || github.token }}
         run: |
+          set -euo pipefail
           if [ "$DO_RELAY" != "true" ]; then
             echo "Relay disabled."
             exit 0
           fi
-          if ! colab --auth=oauth2 status | grep -q "\[$SESSION\]"; then
+          if ! timeout 45 colab --auth=oauth2 status 2>/dev/null | grep -q "\[$SESSION\]"; then
             echo "Session [$SESSION] not present; skipping relay."
             exit 0
           fi
           gh workflow run colab_keepalive.yml \
             -R "${{ github.repository }}" \
             -f session="$SESSION" \
-            -f max_rotations="$MAX_ROTATIONS" \
+            -f max_cycles="$MAX_CYCLES" \
+            -f busy_sec="$BUSY_SEC" \
+            -f sleep_sec="$SLEEP_SEC" \
             -f relay=true
-          echo "Triggered next relay run for $SESSION."
+          echo "Triggered next 5h relay run for [$SESSION]."
