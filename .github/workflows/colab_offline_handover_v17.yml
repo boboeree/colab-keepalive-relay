@@ -1,0 +1,137 @@
+name: Colab Offline 24h Handover & Auto-Grab v17
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_session:
+        description: "Currently active session to wait for natural 24h expiry (NEVER stopped early)"
+        required: false
+        default: "a100_v16"
+      new_session:
+        description: "Next session name to grab once old_session expires"
+        required: false
+        default: "a100_v17"
+      relay:
+        description: "Auto-relay if still waiting or hunting after 4.5h"
+        required: false
+        default: "true"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: colab-handover-${{ inputs.new_session || 'a100_v17' }}
+  cancel-in-progress: false
+
+jobs:
+  wait_and_grab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      PYTHON_KEYRING_BACKEND: keyring.backends.fail.Keyring
+      OLD_SESSION: ${{ inputs.old_session || 'a100_v16' }}
+      NEW_SESSION: ${{ inputs.new_session || 'a100_v17' }}
+      DO_RELAY: ${{ inputs.relay || 'true' }}
+    steps:
+      - name: Install google-colab-cli
+        run: |
+          python3 -m pip install --upgrade pip --quiet
+          python3 -m pip install --quiet google-colab-cli
+
+      - name: Configure Colab OAuth
+        env:
+          COLAB_OAUTH_TOKEN_JSON: ${{ secrets.COLAB_OAUTH_TOKEN_JSON }}
+          COLAB_SESSIONS_JSON: ${{ secrets.COLAB_SESSIONS_JSON }}
+        run: |
+          mkdir -p ~/.config/colab-cli
+          printf '%s' "$COLAB_OAUTH_TOKEN_JSON" > ~/.config/colab-cli/token.json
+          if [ -n "$COLAB_SESSIONS_JSON" ]; then
+            printf '%s' "$COLAB_SESSIONS_JSON" > ~/.config/colab-cli/sessions.json
+          else
+            printf '[]' > ~/.config/colab-cli/sessions.json
+          fi
+          printf '{"enable_update_check": false}\n' > ~/.config/colab-cli/settings.json
+          chmod 600 ~/.config/colab-cli/*.json
+
+      - name: Wait for natural expiry of old_session, then grab >=80GB new_session and launch keepalive
+        id: handover
+        env:
+          GH_TOKEN: ${{ secrets.RELAY_GH_TOKEN }}
+        run: |
+          set -u
+          START_TS=$(date +%s)
+          MAX_RUN_SEC=$((270 * 60))
+          echo "acquired=false" >> "$GITHUB_OUTPUT"
+
+          # Phase 1: Wait passively for OLD_SESSION to expire naturally (NEVER stop OLD_SESSION!)
+          while true; do
+            NOW_TS=$(date +%s)
+            if [ $((NOW_TS - START_TS)) -ge "$MAX_RUN_SEC" ]; then
+              echo "[HANDOVER] Reached 4.5h window while [$OLD_SESSION] still active; will relay."
+              exit 0
+            fi
+            if colab --auth=oauth2 status 2>/dev/null | grep -q "\[$NEW_SESSION\]"; then
+              echo "[HANDOVER] [$NEW_SESSION] is ALREADY active!"
+              break
+            fi
+            if colab --auth=oauth2 status 2>/dev/null | grep -q "\[$OLD_SESSION\]"; then
+              echo "[HANDOVER] $(date -u '+%H:%M:%S UTC'): [$OLD_SESSION] still alive — waiting 90s (never stopping it)..."
+              sleep 90
+            else
+              echo "[HANDOVER] $(date -u '+%H:%M:%S UTC'): [$OLD_SESSION] expired! Starting immediate >=80GB GPU grab for [$NEW_SESSION]!"
+              break
+            fi
+          done
+
+          # Phase 2: Grab >=80GB GPU (G4 -> H100 -> A100 High-RAM -> A100)
+          while ! colab --auth=oauth2 status 2>/dev/null | grep -q "\[$NEW_SESSION\]"; do
+            NOW_TS=$(date +%s)
+            if [ $((NOW_TS - START_TS)) -ge "$MAX_RUN_SEC" ]; then
+              echo "[HANDOVER] Reached 4.5h window while hunting [$NEW_SESSION]; will relay."
+              exit 0
+            fi
+            for gpu_args in "--gpu G4" "--gpu H100" "--gpu A100 --high-mem" "--gpu A100"; do
+              echo "[GRAB] $(date -u '+%H:%M:%S UTC'): Trying colab new -s $NEW_SESSION $gpu_args"
+              timeout 75 colab --auth=oauth2 new -s "$NEW_SESSION" $gpu_args || true
+              if colab --auth=oauth2 status 2>/dev/null | grep -q "\[$NEW_SESSION\]"; then
+                VRAM=$(colab --auth=oauth2 exec -s "$NEW_SESSION" --timeout 60 "import subprocess; print(subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits']).decode().strip().splitlines()[0])" 2>/dev/null | grep -oE '[0-9]+' | tail -n 1 || echo "0")
+                echo "[GRAB] Assigned GPU VRAM=${VRAM} MiB"
+                if [ "${VRAM:-0}" -ge 80000 ]; then
+                  echo "[GRAB] SUCCESS: >=80GB GPU acquired for [$NEW_SESSION]!"
+                  break 2
+                else
+                  echo "[GRAB] VRAM < 80GB; releasing [$NEW_SESSION]..."
+                  colab --auth=oauth2 stop -s "$NEW_SESSION" || true
+                fi
+              fi
+            done
+            sleep 45
+          done
+
+          # Phase 3: Sync COLAB_SESSIONS_JSON and immediately launch colab_keepalive.yml for NEW_SESSION!
+          gh secret set COLAB_SESSIONS_JSON -R "${{ github.repository }}" < ~/.config/colab-cli/sessions.json
+          gh workflow run colab_keepalive.yml \
+            -R "${{ github.repository }}" \
+            -f session="$NEW_SESSION" \
+            -f max_cycles=550 \
+            -f busy_sec=25 \
+            -f sleep_sec=10 \
+            -f relay=true
+          echo "acquired=true" >> "$GITHUB_OUTPUT"
+          echo "[HANDOVER_COMPLETE] [$NEW_SESSION] acquired, COLAB_SESSIONS_JSON synced, and colab_keepalive.yml dispatched!"
+
+      - name: Relay if not yet acquired
+        if: always() && steps.handover.outputs.acquired != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELAY_GH_TOKEN || github.token }}
+        run: |
+          if [ "$DO_RELAY" != "true" ]; then
+            exit 0
+          fi
+          gh workflow run colab_offline_handover_v17.yml \
+            -R "${{ github.repository }}" \
+            -f old_session="$OLD_SESSION" \
+            -f new_session="$NEW_SESSION" \
+            -f relay=true
+          echo "[HANDOVER_RELAY] Dispatched next 4.5h handover watcher for [$OLD_SESSION -> $NEW_SESSION]."
